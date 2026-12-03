@@ -1,676 +1,706 @@
-﻿<#
+<#
     .SYNOPSIS
-        Reads all shortcuts (.lnk and .url) from the Start Menu, resolves their targets,
-        and extracts arguments and icon locations, with URL normalization.
+    Creates or incrementally updates a "Take Over" package in Application Workspace.
 
     .DESCRIPTION
-        This script enumerates shortcuts found in both the All Users Start Menu and
-        the Current User Start Menu. It handles two types of shortcuts:
-        - .lnk (Windows Shortcuts): Retrieves TargetPath, Arguments, and IconLocation
-          using WScript.Shell.
-        - .url (Internet Shortcuts): Parses the .url file content to extract the URL,
-          and IconFile/IconIndex for IconLocation.
-        - It can also resolve .lnk files that point to .url files, replacing the .lnk's
-          target with the actual web URL.
-        - Automatically cleans up URLs by removing excessive forward slashes
-          (e.g., // in paths) to normalize them.
-        - The Get-ResolvedIconFilePath function determines the effective path for icon extraction.
-        - The Get-IconAsBase64 function properly returns only the Base64 string.
-        - The output now includes both the original RawIconLocation and the ResolvedIconPath.
+    Rerunnable version of Create-TakeOverPackage.ps1. Uses the same proven Liquit
+    SDK calls as the original, but instead of always creating a new package it will:
+    find or create the package, snapshot, and install action set, read the actions
+    that already exist, skip any package whose take-over action already exists, and
+    create take-over actions only for packages that are new since the last run.
 
-    .PARAMETER CreateEntitlements
-        A switch parameter. If present, the script will create a context for all users and devices and then add an
-        entitlement to that context to the package.
+    Supports Windows and macOS Process Start launch actions. macOS packages receive
+    file-exists detection only; the process-not-running filter is Windows-only
+    until macOS process naming is validated.
 
-    .PARAMETER CreateDesktopIcons
-        A switch parameter. If present, the script will create desktop icons during the entitlement of a package
+    Full detail is always written to the log file. Terminal output is controlled
+    with -ConsoleOutput (Quiet, Normal, Verbose).
 
-    .PARAMETER CreateStartMenuIcons
-        A switch parameter. If present, the script will create start menu icons during the entitlement of a package
+    .EXAMPLE
+    .\Create-TakeOverPackage.ps1 -LiquitURL 'https://zone.example.com'
+
+    .EXAMPLE
+    # Include unmanaged packages in discovery.
+    .\Create-TakeOverPackage.ps1 -AddUnmanaged
+
+    .EXAMPLE
+    # Show every detail in the terminal (troubleshooting).
+    .\Create-TakeOverPackage.ps1 -ConsoleOutput Verbose
+
+    .EXAMPLE
+    # Unattended run: no grids, process filter applied to all Windows candidates.
+    .\Create-TakeOverPackage.ps1 -SelectPackages:$false -SelectProcessFilterPackages:$false
+
+    .EXAMPLE
+    # No process-not-running filter at all.
+    .\Create-TakeOverPackage.ps1 -AddProcessNotRunningFilter:$false
 
     .NOTES
-        Author: John Yoakum
-        Date: July 7, 2025
-        Version: 1.4 - Enhanced icon extraction debugging and error handling.
+    Version: 3.1
+    Based on Create-TakeOverPackage.ps1 (John Yoakum, Recast Software).
 
-        Requires PowerShell 3.0 or later.
-        Runs best with Administrator privileges to access all Start Menu paths.
+    Changes:
+    - Rerunnable package, snapshot, and action-set creation.
+    - Existing-action detection; only new take-over actions are created.
+    - Optional package selection and per-package process-filter selection.
+    - Process-not-running filter in a separate filter set (AND logic).
+    - macOS Process Start support (file-exists detection only).
+    - Collection, identity, and entitlement retry handling.
+    - Leveled logging: full detail to file, filtered output to terminal.
 #>
-param (
-    [switch]$CreateEntitlements = $false,
-    [switch]$CreateDesktopIcons = $false,
-    [switch]$CreateStartMenuIcons = $false
+param(
+    [switch]$AddUnmanaged,
+    [switch]$SelectPackages = $true,
+    [switch]$AddProcessNotRunningFilter = $true,
+    [switch]$SelectProcessFilterPackages = $true,
+    [switch]$CreateCollections = $true,
+    [switch]$CreateEntitlements = $true,
+    [switch]$CreateDesktopIcons = $true,
+    [switch]$CreateStartMenuIcons = $true,
+    [string]$LiquitURL = '',
+    [string]$Username = 'LOCAL\aw.api',
+    [pscredential]$Credential,
+    [string]$TakeOverPackageName = 'Take Over Applications',
+    [string]$SnapshotName = 'Take Over',
+    [string]$ActionSetName = 'Take Over Install',
+    [string]$LiquitModulePath = 'C:\Program Files (x86)\Liquit Workspace\PowerShell\Liquit.Server.PowerShell.dll',
+    [string]$LogPath,
+    [ValidateSet('AppName', 'BundleName')]
+    [string]$MacProcessNameFormat = 'AppName',
+
+    [ValidateSet('Quiet', 'Normal', 'Verbose')]
+    [string]$ConsoleOutput = 'Normal'
 )
 
-Add-Type -AssemblyName System.Drawing
+$ErrorActionPreference = 'Stop'
 
-Function Get-Shortcuts {
-    $ExcludeApps = @(
-        "Microsoft Edge",
-        "Application", # If 'Microsoft Edge' or other apps are still grouped as 'Application'
-        "OneDrive",
-        "OneDrive for Business",
-        "Skype for Business",
-        "Skype for Business Recording Manager",
-        "Application Workspace",
-        "Visual Studio Installer",
-        "Wordpad",
-        "Windows Media Player Legacy"
+# ---- Parameter validation (same rules as the original) ------------------
+if ($CreateEntitlements -and -not $CreateCollections) {
+    throw 'The -CreateCollections parameter must be specified when -CreateEntitlements is specified.'
+}
+if (($CreateDesktopIcons -or $CreateStartMenuIcons) -and -not $CreateEntitlements) {
+    throw 'The -CreateEntitlements parameter must be specified when icon creation is enabled.'
+}
+if ([string]::IsNullOrWhiteSpace($LiquitURL)) {
+    $LiquitURL = Read-Host 'Enter the Application Workspace zone URL (for example https://zone.example.com)'
+    if ([string]::IsNullOrWhiteSpace($LiquitURL)) {
+        throw 'The -LiquitURL parameter is required.'
+    }
+}
+
+# ---- Logging ------------------------------------------------------------
+if ([string]::IsNullOrWhiteSpace($LogPath)) {
+    $scriptDirectory = $PSScriptRoot
+    if ([string]::IsNullOrWhiteSpace($scriptDirectory) -and $MyInvocation.MyCommand.Path) {
+        $scriptDirectory = Split-Path -Parent $MyInvocation.MyCommand.Path
+    }
+    if ([string]::IsNullOrWhiteSpace($scriptDirectory)) {
+        $scriptDirectory = (Get-Location).Path
+    }
+    $LogPath = Join-Path -Path $scriptDirectory -ChildPath ("Create-TakeOverPackage-{0:yyyyMMdd-HHmmss}.log" -f (Get-Date))
+}
+
+$script:Summary = [ordered]@{
+    PackagesScanned       = 0
+    PackagesSkipped       = 0
+    SkippedUnmanaged      = 0
+    SkippedNoProduction   = 0
+    SkippedNoLaunchAction = 0
+    CandidatesFound       = 0
+    CandidatesSelected    = 0
+    ActionsCreated        = 0
+    ActionsSkipped        = 0
+    CollectionsCreated    = 0
+    EntitlementsCreated   = 0
+    Warnings              = 0
+    Errors                = 0
+}
+
+function Write-Log {
+    param(
+        [Parameter(Mandatory)]
+        [ValidateSet('DEBUG', 'INFO', 'WARN', 'ERROR')]
+        [string]$Level,
+
+        [Parameter(Mandatory)]
+        [string]$Message
     )
 
-    # Helper function to normalize URLs (remove extra slashes in path)
-    function Normalize-UrlPath {
-        param (
-            [string]$Url
-        )
-        if ([string]::IsNullOrWhiteSpace($Url)) {
-            return $Url
-        }
-        # Replaces // with / unless it's part of http:// or https://
-        return $Url -replace '(?<!:)/{2,}', '/'
+    # Local time, no UTC 'Z' suffix.
+    $line = '{0:yyyy-MM-dd HH:mm:ss} [{1}] {2}' -f (Get-Date), $Level, $Message
+
+    # The log file always receives full detail.
+    Add-Content -LiteralPath $LogPath -Value $line -Encoding UTF8
+
+    if ($Level -eq 'WARN')  { $script:Summary.Warnings++ }
+    if ($Level -eq 'ERROR') { $script:Summary.Errors++ }
+
+    # The terminal receives only what matches the console level.
+    $showOnConsole = switch ($ConsoleOutput) {
+        'Quiet'   { $Level -in @('WARN', 'ERROR') }
+        'Normal'  { $Level -ne 'DEBUG' }
+        'Verbose' { $true }
     }
 
-    # Function to get .LNK (Windows Shortcut) details
-    function Get-LnkShortcutInfo {
-        param (
-            [string]$Path
-        )
+    if ($showOnConsole) {
+        $color = switch ($Level) {
+            'DEBUG' { 'DarkGray' }
+            'INFO'  { 'Gray' }
+            'WARN'  { 'Yellow' }
+            'ERROR' { 'Red' }
+        }
+        Write-Host $line -ForegroundColor $color
+    }
+}
 
-        try {
-            $shell = New-Object -ComObject WScript.Shell
-            $shortcut = $shell.CreateShortcut($Path)
+function New-TakeOverEntitlementIcons {
+    param([bool]$Desktop, [bool]$StartMenu)
+    if (-not $Desktop -and -not $StartMenu) { return $null }
+    $command = Get-Command New-LiquitPackageEntitlement -ErrorAction Stop
+    $iconsParameter = $command.Parameters['Icons']
+    if (-not $iconsParameter -or -not $iconsParameter.ParameterType) {
+        throw 'New-LiquitPackageEntitlement does not expose a usable -Icons parameter.'
+    }
+    $icons = [Activator]::CreateInstance($iconsParameter.ParameterType)
+    $icons.Desktop = $Desktop
+    $icons.StartMenu = $StartMenu
+    return $icons
+}
 
-            $targetPath = $shortcut.TargetPath
-            $arguments = $shortcut.Arguments
-            $iconLocation = $shortcut.IconLocation # This is the raw IconLocation from the LNK
+Write-Host "Detailed log: $LogPath" -ForegroundColor Cyan
 
-            [System.Runtime.InteropServices.Marshal]::ReleaseComObject($shortcut) | Out-Null
-            [System.Runtime.InteropServices.Marshal]::ReleaseComObject($shell) | Out-Null
+# ---- Load module (same as original) -------------------------------------
+if (-not (Test-Path $LiquitModulePath)) {
+    if ($MyInvocation.MyCommand.Source) {
+        $LiquitModulePath = (Split-Path -Parent $MyInvocation.MyCommand.Definition) + '\Liquit.Server.PowerShell.dll'
+    }
+    if (-not (Test-Path $LiquitModulePath)) {
+        throw 'Unable to find Liquit.Server.PowerShell.dll'
+    }
+}
+Import-Module $LiquitModulePath -Global
 
-            # --- NEW LOGIC: Check if LNK target is a .URL file and resolve it ---
-            if (-not ([string]::IsNullOrWhiteSpace($targetPath)) -and `
-                $targetPath.ToLower().EndsWith(".url") -and `
-                (Test-Path -Path $targetPath -PathType Leaf) # Ensure it's an existing file
-               ) {
-                Write-Verbose "LNK shortcut '$Path' points to a URL file: '$targetPath'. Resolving..."
-                $urlInfo = Get-UrlShortcutInfo -Path $targetPath # Recursively call the URL parser
-                if ($urlInfo) {
-                    # Normalize the URL path here
-                    $resolvedTargetPath = Normalize-UrlPath -Url $urlInfo.TargetPath
-                    $resolvedArguments = "" # LNK pointing to URL doesn't have separate arguments for the URL
+[System.Reflection.Assembly]::LoadWithPartialName('System.IO.Compression') | Out-Null
+[System.Reflection.Assembly]::LoadWithPartialName('System.IO.Compression.FileSystem') | Out-Null
 
-                    # Prefer the LNK's iconLocation, but fall back to the URL's iconLocation if LNK's is empty or generic
-                    $resolvedIconLocation = $iconLocation
-                    if ([string]::IsNullOrWhiteSpace($resolvedIconLocation) -or ($resolvedIconLocation -match "^%SystemRoot%\\System32\\SHELL32\.dll,") -or ($resolvedIconLocation -match "^\s*,\s*\d+\s*$")) {
-                        $resolvedIconLocation = $urlInfo.IconLocation
-                    }
+# ---- Credentials --------------------------------------------------------
+if (-not $Credential) {
+    $Credential = Get-Credential -UserName $Username -Message "Enter credentials for $Username"
+}
+if (-not $Credential) { throw 'Credential prompt was canceled.' }
 
-                    return [PSCustomObject]@{
-                        Type         = "LNK_RESOLVED_URL" # Indicates an LNK whose target was resolved to a URL
-                        TargetPath   = $resolvedTargetPath
-                        Arguments    = $resolvedArguments
-                        IconLocation = $resolvedIconLocation
+Connect-LiquitWorkspace -URI $LiquitURL -Credential $Credential
+Write-Log INFO "Connected to $LiquitURL."
+
+# ---- Discover one eligible Process Start launch action per package ------
+#      (Windows and macOS)
+$TakeOverCommands = [System.Collections.ArrayList]::new()
+$AllPackages = @(Get-LiquitPackage)
+$packageTotal = $AllPackages.Count
+$packageIndex = 0
+
+$systemPathPatterns = @(
+    '^\$\{WinDir\}(\\|$)'
+    '^\$\{SystemRoot\}(\\|$)'
+    '^\$\{Windows\}(\\|$)'
+)
+$expandedSystemRoots = @(
+    "$env:SystemRoot\System32"
+    "$env:SystemRoot\SysWOW64"
+    "$env:SystemRoot"
+)
+
+foreach ($Package in $AllPackages) {
+    $packageIndex++
+    Write-Progress `
+        -Activity 'Discovering takeover candidates' `
+        -Status "$packageIndex of $packageTotal - $($Package.Name)" `
+        -PercentComplete (($packageIndex / [Math]::Max($packageTotal, 1)) * 100)
+
+    $script:Summary.PackagesScanned++
+
+    try {
+        $Attribute = Get-LiquitAttribute -Entity $Package
+        $Managed = [bool]$Attribute
+
+        if (-not $Managed -and -not $AddUnmanaged) {
+            $script:Summary.PackagesSkipped++
+            $script:Summary.SkippedUnmanaged++
+            Write-Log DEBUG "Skipped package '$($Package.Name)' because it is unmanaged (use -AddUnmanaged to include)."
+            continue
+        }
+
+        $Snapshot = Get-LiquitPackageSnapshot -Package $Package |
+            Where-Object { $_.Type -eq 'Production' } |
+            Select-Object -First 1
+
+        if (-not $Snapshot) {
+            $script:Summary.PackagesSkipped++
+            $script:Summary.SkippedNoProduction++
+            Write-Log DEBUG "Skipped package '$($Package.Name)' because it has no Production snapshot."
+            continue
+        }
+
+        $ActionSets = Get-LiquitActionSet -Snapshot $Snapshot | Where-Object { $_.Type -eq 'Launch' }
+        $validActionFound = $false
+
+        foreach ($Actionset in $ActionSets) {
+            $AllLaunchActions = @(Get-LiquitAction -ActionSet $Actionset)
+
+            foreach ($candidateAction in $AllLaunchActions) {
+                $settingsText = ''
+                try {
+                    $settingsText = $candidateAction.Settings | ConvertTo-Json -Compress -Depth 5
+                }
+                catch {
+                    $settingsText = '<settings could not be serialized>'
+                }
+
+                Write-Log DEBUG "Launch action found in package '$($Package.Name)' (action set '$($Actionset.Name)', action '$($candidateAction.Name)', type '$($candidateAction.Type)'): $settingsText"
+
+                if ([string]$candidateAction.Type -ne 'processstart') { continue }
+
+                $directory  = [string]$candidateAction.Settings.directory
+                $actionFile = [string]$candidateAction.Settings.name
+                if ([string]::IsNullOrWhiteSpace($actionFile)) { continue }
+
+                # The full path may live entirely in 'name', or be split across
+                # 'directory' + 'name'. Join only when 'name' is not already a path.
+                $nameAlreadyContainsPath =
+                    $actionFile -match '^[\\/]' -or
+                    $actionFile -match '^[A-Za-z]:[\\/]' -or
+                    $actionFile -match '^\$\{[^}]+\}[\\/]'
+
+                if ([string]::IsNullOrWhiteSpace($directory) -or $nameAlreadyContainsPath) {
+                    $filePath = $actionFile
+                }
+                else {
+                    $filePath = Join-Path -Path $directory -ChildPath $actionFile
+                }
+
+                # ---- System executable exclusion (AW variables and expanded paths)
+                $normalizedPath = $filePath.Replace('/', '\').Trim()
+                $isSystemFile = $false
+
+                foreach ($pattern in $systemPathPatterns) {
+                    if ($normalizedPath -match $pattern) {
+                        $isSystemFile = $true
+                        break
                     }
                 }
-            }
-            # Original LNK path
-            return [PSCustomObject]@{
-                Type         = "LNK"
-                TargetPath   = $targetPath
-                Arguments    = $arguments
-                IconLocation = $iconLocation
-            }
-        }
-        catch {
-            Write-Warning "Failed to get LNK shortcut info for '$Path'. Error: $($_.Exception.Message)"
-            return $null
-        }
-    }
 
-    # Function to get .URL (Internet Shortcut) details
-    function Get-UrlShortcutInfo {
-        param (
-            [string]$Path
-        )
-
-        try {
-            # Read as single string for regex, handling potential encoding issues
-            $content = Get-Content -Path $Path -ErrorAction Stop -Raw -Encoding Default
-
-            # Initialize variables to empty string to prevent null issues
-            $url = ""
-            $iconFile = ""
-            $iconIndex = ""
-
-            # Safely extract URL using regex (case-insensitive, multiline)
-            $urlMatch = [regex]::Match($content, "(?mi)^URL=(.*)")
-            if ($urlMatch.Success) {
-                $url = $urlMatch.Groups[1].Value.Trim()
-            }
-        
-            # Safely extract IconFile using regex
-            $iconFileMatch = [regex]::Match($content, "(?mi)^IconFile=(.*)")
-            if ($iconFileMatch.Success) {
-                $iconFile = $iconFileMatch.Groups[1].Value.Trim()
-            }
-
-            # Safely extract IconIndex using regex
-            $iconIndexMatch = [regex]::Match($content, "(?mi)^IconIndex=(.*)")
-            if ($iconIndexMatch.Success) {
-                $iconIndex = $iconIndexMatch.Groups[1].Value.Trim()
-            }
-
-            $iconLocation = $null
-            if (-not ([string]::IsNullOrWhiteSpace($iconFile))) {
-                $iconLocation = $iconFile
-                if (-not ([string]::IsNullOrWhiteSpace($iconIndex))) {
-                    $iconLocation += ",$iconIndex" # Combine path and index like LNKs
-                }
-            }
-
-            # Normalize the URL path here before returning
-            $normalizedUrl = Normalize-UrlPath -Url $url
-
-            return [PSCustomObject]@{
-                Type         = "URL"
-                TargetPath   = $normalizedUrl # Return the normalized URL
-                Arguments    = ""            # .url files don't have separate arguments
-                IconLocation = $iconLocation
-            }
-        }
-        catch {
-            Write-Warning "Failed to get URL shortcut info for '$Path'. Error: $($_.Exception.Message)"
-            return $null
-        }
-    }
-
-    # --- Function to get Target-Based Application Name ---
-    function Get-TargetBasedAppName {
-        param (
-            [string]$TargetPath,
-            [string]$ShortcutType # LNK, URL, LNK_RESOLVED_URL
-        )
-
-        $appName = "Other / Uncategorized (Target)" # Default if no specific app name is found
-
-        if ($ShortcutType -eq "LNK") {
-            $targetDirectory = $null
-            if (Test-Path -Path $TargetPath -PathType Leaf) { $targetDirectory = [System.IO.Path]::GetDirectoryName($TargetPath) }
-            elseif (Test-Path -Path $TargetPath -PathType Container) { $targetDirectory = $TargetPath }
-        
-            if ($targetDirectory) {
-                $currentPathSegment = $targetDirectory
-            
-                # Common program installation roots (normalized for consistent comparison)
-                $programRoots = @(
-                    "$env:ProgramFiles(x86)",
-                    "$env:ProgramFiles",
-                    "$env:LocalAppData\Programs"
-                ) | ForEach-Object { $_.TrimEnd('\').ToLower() }
-            
-                # List of common vendor folders (can be expanded based on your environment)
-                $vendorList = @("microsoft", "google", "mozilla", "adobe", "apple", "videolan", "vmware", "citrix", "hp", "dell", "autodesk", "ibm", "oracle", "epic games", "steam", "riot games", "nvidia corporation", "intel")
-
-                # This loop tries to find the most relevant application folder name by walking up the path
-                while ($currentPathSegment) {
-                    $parentDir = [System.IO.Path]::GetDirectoryName($currentPathSegment)
-                
-                    if (-not $parentDir) { break } # Reached drive root
-
-                    $segmentName = [System.IO.Path]::GetFileName($currentPathSegment) # e.g., "Application" for Edge, "Office16" for Word
-                    $parentSegmentName = [System.IO.Path]::GetFileName($parentDir) # e.g., "Edge" for Edge, "root" for Word
-                    $parentDirLower = $parentDir.ToLower()
-                
-                    if ($programRoots -contains $parentDirLower) {
-                        return $segmentName
-                    }
-
-                    $grandParentDir = [System.IO.Path]::GetDirectoryName($parentDir)
-                    if ($grandParentDir) {
-                        $grandParentSegmentName = [System.IO.Path]::GetFileName($grandParentDir) # e.g., "Microsoft" for Edge, "Microsoft Office" for Word (from Root\Office16)
-                        $greatGrandParentDir = [System.IO.Path]::GetDirectoryName($grandParentDir)
-                    
-                        if ($greatGrandParentDir) {
-                            $greatGrandParentDirLower = $greatGrandParentDir.ToLower()
-                            if ($programRoots -contains $greatGrandParentDirLower) {
-                                if ($grandParentSegmentName.ToLower() -in $vendorList) {
-                                    # This means we are in a structure like: ProgramFiles\Vendor\AppName\SubFolder
-                                    # The AppName is $parentSegmentName (e.g., "Edge" or "Acrobat DC")
-                                    return $parentSegmentName
-                                }
-                            }
+                if (-not $isSystemFile) {
+                    $expandedPath = [Environment]::ExpandEnvironmentVariables($normalizedPath)
+                    foreach ($systemRoot in $expandedSystemRoots) {
+                        if (
+                            -not [string]::IsNullOrWhiteSpace($systemRoot) -and
+                            $expandedPath.StartsWith($systemRoot, [System.StringComparison]::OrdinalIgnoreCase)
+                        ) {
+                            $isSystemFile = $true
+                            break
                         }
                     }
-                
-                    $currentPathSegment = $parentDir # Move up one level
                 }
-            
-                $lastFolder = [System.IO.Path]::GetFileName($targetDirectory)
-                if (-not ([string]::IsNullOrWhiteSpace($lastFolder))) {
-                    return $lastFolder # Use the last folder name in the target path
-                } else {
-                    return $targetDirectory # If it's a drive root or something unidentifiable, use the full path
+
+                if ($isSystemFile) {
+                    Write-Log DEBUG "Skipped a launch action in '$($Package.Name)' because it points to a system executable: $filePath"
+                    continue
                 }
+
+                # ---- Platform and process name
+                $displayName = if ($Package.DisplayName) { [string]$Package.DisplayName } else { [string]$Package.Name }
+
+                $isMacPackage =
+                    $Package.Name -like 'MAC -*' -or
+                    $filePath -match '(?i)\.app(?:[/\\]|$)'
+                if ($isMacPackage) {
+                    $platform   = 'macOS'
+                    $bundleName = Split-Path -Path $filePath -Leaf   # e.g. Slack.app
+
+                    $processName = if ($MacProcessNameFormat -eq 'BundleName') {
+                        $bundleName
+                    }
+                    else {
+                        $bundleName -replace '(?i)\.app$', ''
+                    }
+                }
+                else {
+                    $platform    = 'Windows'
+                    $processName = Split-Path -Path $filePath -Leaf   # e.g. chrome.exe
+                }
+
+                $NewPackage = [PSCustomObject]@{
+                    PackageID   = [string]$Package.ID
+                    PackageName = [string]$Package.Name
+                    DisplayName = $displayName
+                    PathToFile  = $directory
+                    FileName    = $processName
+                    FullPath    = [string]$filePath
+                    Managed     = $Managed
+                    Platform    = $platform
+                }
+                [void]$TakeOverCommands.Add($NewPackage)
+
+                Write-Log DEBUG (
+                    "Added takeover candidate: Package='$($Package.Name)'; " +
+                    "PackageID='$($Package.ID)'; Platform='$platform'; " +
+                    "Path='$filePath'; ProcessName='$processName'."
+                )
+
+                $validActionFound = $true
+                break
             }
-        } elseif ($ShortcutType -in ("URL", "LNK_RESOLVED_URL")) {
-            # For URLs, group by domain name
-            try {
-                $uri = New-Object System.Uri($TargetPath)
-                $hostName = $uri.Host
-                if ($hostName.StartsWith("www.", [System.StringComparison]::OrdinalIgnoreCase)) {
-                    $hostName = $hostName.Substring(4) # Remove "www." for cleaner grouping
-                }
-                return $hostName
-            } catch {
-                return "Web (Other)" # Fallback for malformed URLs
-            }
+
+            if ($validActionFound) { break }
         }
-        return $appName # Return default if none of the above applied
+
+        if (-not $validActionFound) {
+            $script:Summary.PackagesSkipped++
+            $script:Summary.SkippedNoLaunchAction++
+            Write-Log DEBUG (
+                "Skipped package '$($Package.Name)' because no supported file-based " +
+                "Process Start launch action was found. Store, URL, service, runtime, " +
+                "and dependency packages require separate detection logic."
+            )
+        }
+    }
+    catch {
+        Write-Log ERROR "Discovery failed for package '$([string]$Package.Name)': $($_.Exception.Message)"
+    }
+}
+
+Write-Progress -Activity 'Discovering takeover candidates' -Completed
+
+$script:Summary.CandidatesFound    = $TakeOverCommands.Count
+$script:Summary.CandidatesSelected = $TakeOverCommands.Count
+Write-Log INFO "Found $($TakeOverCommands.Count) takeover candidates."
+
+# ---- Optionally let the admin choose which packages get a take-over -----
+#      action at all. Unselected candidates are dropped before any create
+#      activity.
+if ($SelectPackages -and $TakeOverCommands.Count -gt 0) {
+    $pickInput = $TakeOverCommands | ForEach-Object {
+        [pscustomobject]@{
+            DisplayName = $_.DisplayName
+            Platform    = $_.Platform
+            FileName    = $_.FileName
+            FullPath    = $_.FullPath
+            PackageName = $_.PackageName
+            PackageID   = $_.PackageID
+        }
     }
 
-    # NEW FUNCTION: To determine the actual file path used for icon extraction
-    function Get-ResolvedIconFilePath {
-        param (
-            [string]$IconLocation,
-            [string]$FallbackTargetPath # The shortcut's TargetPath
-        )
+    $picked = @($pickInput | Out-GridView -Title 'Select which packages to create take-over actions for (Ctrl/Shift for multi-select, then OK). Cancel = none.' -OutputMode Multiple)
 
-        $resolvedPath = $null
-        $iconIndex = 0 # Default icon index, not strictly used for path resolution but might be informative
+    $pickedIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($p in $picked) { [void]$pickedIds.Add([string]$p.PackageID) }
 
-        # If IconLocation is empty or only an index (e.g., ",0"), use FallbackTargetPath
-        if ([string]::IsNullOrWhiteSpace($IconLocation) -or ($IconLocation -match "^\s*,\s*\d+\s*$")) {
-            $resolvedPath = $FallbackTargetPath
-            # If IconLocation *was* just an index, try to parse it for verbose output
-            if ($IconLocation -match "^\s*,\s*(\d+)\s*$") {
-                [int]::TryParse($matches[1].Trim(), [ref]$iconIndex) | Out-Null
-            }
+    $filtered = [System.Collections.ArrayList]::new()
+    foreach ($cmd in $TakeOverCommands) {
+        if ($pickedIds.Contains([string]$cmd.PackageID)) {
+            [void]$filtered.Add($cmd)
         }
-        elseif ($IconLocation -like "*,*") {
-            # IconLocation contains a path and an index (e.g., "C:\path\to\file.exe,0")
-            $parts = $IconLocation.Split(',')
-            $resolvedPath = $parts[0].Trim()
-            if ($parts.Length -gt 1) {
-                [int]::TryParse($parts[1].Trim(), [ref]$iconIndex) | Out-Null
-            }
-        } else {
-            # IconLocation is just a path (e.g., "C:\path\to\icon.ico")
-            $resolvedPath = $IconLocation.Trim()
+        else {
+            Write-Log DEBUG "Package '$($cmd.DisplayName)' was not selected in the takeover package grid."
         }
-
-        # Resolve any environment variables in the path (e.g., %SystemRoot%)
-        $resolvedPath = [System.Environment]::ExpandEnvironmentVariables($resolvedPath)
-        
-        # If the resolved path is a URL, it cannot be used for direct icon extraction by System.Drawing
-        if ($resolvedPath -match "^https?://|^ftp://|^file://") {
-            # Returning a distinct string here to avoid confusion with actual file paths
-            return "IS_URL_TARGET:$resolvedPath"
-        }
-
-        return $resolvedPath # Return the determined file path
     }
+    $TakeOverCommands = $filtered
 
+    $script:Summary.CandidatesSelected = $TakeOverCommands.Count
+    Write-Log INFO "Admin selected $($TakeOverCommands.Count) package(s) to create take-over actions for."
+}
 
-    # Function to extract an icon and convert it to a Base64 string (PNG format)
-    function Get-IconAsBase64 {
-        param (
-            [string]$ResolvedFilePath # Now directly takes the resolved file path
-        )
+# ---- Warn about duplicate display names ---------------------------------
+#      Action and collection names are based on DisplayName, so packages that
+#      share one would collide.
+$duplicateDisplayNames = $TakeOverCommands |
+    Group-Object -Property DisplayName |
+    Where-Object { $_.Count -gt 1 }
 
-        # Write-Host "DEBUG: Get-IconAsBase64 called for path: '$ResolvedFilePath'" -ForegroundColor Yellow
-
-        # Check if the path indicates it's a URL target from Get-ResolvedIconFilePath
-        if ($ResolvedFilePath -match "^IS_URL_TARGET:") {
-            # Write-Host "DEBUG: '$ResolvedFilePath' is a URL target. Cannot extract icon. Returning null." -ForegroundColor Red
-            return $null
-        }
-
-        if ([string]::IsNullOrWhiteSpace($ResolvedFilePath)) {
-            # Write-Host "DEBUG: ResolvedFilePath is empty or null. Returning null." -ForegroundColor Red
-            return $null
-        }
-
-        # Explicitly check Test-Path and log its result
-        $fileExists = Test-Path -LiteralPath $ResolvedFilePath -PathType Leaf
-        if (-not $fileExists) {
-            # Write-Host "DEBUG: Icon file NOT FOUND at path: '$ResolvedFilePath'. Returning null." -ForegroundColor Red
-            return $null
-        } else {
-            # Write-Host "DEBUG: Icon file FOUND at path: '$ResolvedFilePath'." -ForegroundColor Green
-        }
-
-        try {
-            $icon = $null
-            
-            if ($ResolvedFilePath.ToLower().EndsWith(".ico")) {
-                # Write-Host "DEBUG: Attempting to load icon from ICO file: '$ResolvedFilePath'." -ForegroundColor Cyan
-                try {
-                    $icon = New-Object System.Drawing.Icon($ResolvedFilePath)
-                } catch {
-                    # Write-Host "DEBUG: ERROR - Failed to create System.Drawing.Icon from ICO file '$ResolvedFilePath'. Exception: $($_.Exception.Message)" -ForegroundColor Red
-                    $icon = $null # Ensure $icon is null if creation failed
-                }
-            } else {
-                # Write-Host "DEBUG: Attempting to extract associated icon from executable/DLL: '$ResolvedFilePath'." -ForegroundColor Cyan
-                try {
-                    $icon = [System.Drawing.Icon]::ExtractAssociatedIcon($ResolvedFilePath)
-                } catch {
-                    # Write-Host "DEBUG: ERROR - Failed to call ExtractAssociatedIcon for '$ResolvedFilePath'. Exception: $($_.Exception.Message)" -ForegroundColor Red
-                    $icon = $null # Ensure $icon is null if an exception occurred during call
-                }
-            }
-        
-            # --- CRUCIAL DEBUGGING STEP: Check if $icon object was successfully created/extracted ---
-            if ($icon -eq $null) {
-                # Write-Host "DEBUG: Icon object is NULL after extraction attempt for '$ResolvedFilePath'. This means no icon was found or could be loaded." -ForegroundColor Magenta
-                return $null
-            } else {
-                # Write-Host "DEBUG: Icon object SUCCESSFULLY extracted/loaded for '$ResolvedFilePath'. Proceeding to Base64 conversion." -ForegroundColor Green
-            }
-            # --- END CRUCIAL DEBUGGING STEP ---
-
-            $bitmap = $icon.ToBitmap()
-            $ms = New-Object System.IO.MemoryStream
-            
-            $bitmap.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
-            
-            $byteArray = $ms.ToArray()
-            
-            $ms.Dispose()
-            $bitmap.Dispose()
-            $icon.Dispose()
-
-            $base64String = [System.Convert]::ToBase64String($byteArray)
-            # Write-Host "DEBUG: Successfully converted icon from '$ResolvedFilePath' to Base64. Length: $($base64String.Length)." -ForegroundColor Green
-            return $base64String
-        }
-        catch {
-            # Catch all other unexpected errors during bitmap/stream operations
-            # Write-Host "DEBUG: UNEXPECTED ERROR during icon conversion for '$ResolvedFilePath'. Exception: $($_.Exception.Message)" -ForegroundColor Red
-        }
-        
-        # Write-Host "DEBUG: Reaching end of Get-IconAsBase64 without successful Base64 return for '$ResolvedFilePath'. Returning null." -ForegroundColor Red
-        return $null
-    }
-    
-    # Common Start Menu paths
-    $startMenuPaths = @(
-        "$env:ProgramData\Microsoft\Windows\Start Menu", # All Users Start Menu
-        "$env:AppData\Microsoft\Windows\Start Menu"      # Current User Start Menu
+foreach ($group in $duplicateDisplayNames) {
+    $packageNames = ($group.Group | ForEach-Object { $_.PackageName }) -join '; '
+    Write-Log WARN (
+        "Multiple selected packages share display name '$($group.Name)': $packageNames. " +
+        "Only the first will receive 'Take Over $($group.Name)' and they will share one " +
+        "collection. Select only one of them."
     )
+}
 
-    $allShortcuts = @()
+# ---- Optionally let the admin choose which Windows packages get the -----
+#      process-not-running filter. macOS packages are excluded because the
+#      filter is Windows-only.
+$processFilterIds = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 
-    foreach ($smPath in $startMenuPaths) {
-        if (Test-Path $smPath) {
-            # Include both .lnk and .url files in the search
-            $allShortcuts += Get-ChildItem -Path $smPath -Recurse -Include *.lnk, *.url -ErrorAction SilentlyContinue
+if ($AddProcessNotRunningFilter -and $SelectProcessFilterPackages -and $TakeOverCommands.Count -gt 0) {
+    $gridInput = $TakeOverCommands | ForEach-Object {
+        [pscustomobject]@{
+            DisplayName = $_.DisplayName
+            Platform    = $_.Platform
+            ProcessName = $_.FileName
+            FullPath    = $_.FullPath
+            PackageName = $_.PackageName
+            PackageID   = $_.PackageID
         }
     }
 
-    if ($allShortcuts.Count -eq 0) {
-        Write-Warning "No shortcuts found in the specified Start Menu paths."
-        return @()
+    $selection = @($gridInput | Out-GridView -Title 'Select packages to receive the "process not running" filter (Ctrl/Shift for multi-select, then OK). Cancel = none.' -OutputMode Multiple)
+
+    foreach ($sel in $selection) { [void]$processFilterIds.Add([string]$sel.PackageID) }
+    Write-Log INFO "Admin selected $($processFilterIds.Count) package(s) for the process-not-running filter."
+}
+elseif ($AddProcessNotRunningFilter -and $TakeOverCommands.Count -gt 0) {
+    foreach ($cmd in $TakeOverCommands) { [void]$processFilterIds.Add([string]$cmd.PackageID) }
+    Write-Log INFO "Process-not-running filter will be applied to all $($processFilterIds.Count) candidate(s)."
+}
+
+if ($TakeOverCommands.Count -eq 0) {
+    Write-Log WARN 'No packages are selected for takeover. Nothing to create.'
+}
+
+# ---- Find or create package / snapshot / install action set -------------
+$targetPackageName = "TO - $TakeOverPackageName"
+
+$AWPackage = Get-LiquitPackage -Name $targetPackageName -ErrorAction SilentlyContinue |
+    Where-Object { [string]$_.Name -eq $targetPackageName } |
+    Select-Object -First 1
+
+if (-not $AWPackage) {
+    $AWPackage = New-LiquitPackage -Name $targetPackageName -Type 'Custom' -DisplayName $TakeOverPackageName -Priority 100 -Enabled $true -Web $false
+    Write-Log INFO "Created package '$targetPackageName'."
+}
+else {
+    Write-Log INFO "Found existing package '$targetPackageName'."
+}
+
+$AWSnapshot = Get-LiquitPackageSnapshot -Package $AWPackage |
+    Where-Object { $_.Name -eq $SnapshotName } |
+    Select-Object -First 1
+
+if (-not $AWSnapshot) {
+    $AWSnapshot = New-LiquitPackageSnapshot -Package $AWPackage -Name $SnapshotName
+    Write-Log INFO "Created snapshot '$SnapshotName'."
+}
+else {
+    Write-Log INFO "Found existing snapshot '$SnapshotName'."
+}
+
+$ActionSet = Get-LiquitActionSet -Snapshot $AWSnapshot |
+    Where-Object { $_.Type -eq 'Install' -and $_.Name -eq $ActionSetName } |
+    Select-Object -First 1
+
+if (-not $ActionSet) {
+    $ActionSet = New-LiquitActionSet -Snapshot $AWSnapshot -Type Install -Name $ActionSetName -Enabled $true -Frequency OncePerDevice -Process Sequential
+    Write-Log INFO "Created action set '$ActionSetName'."
+}
+else {
+    Write-Log INFO "Found existing action set '$ActionSetName'."
+}
+
+# ---- Read existing action names so we can skip work already done --------
+$existingActionNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($existing in @(Get-LiquitAction -ActionSet $ActionSet)) {
+    $existingName = [string]$existing.Name
+    if (-not [string]::IsNullOrWhiteSpace($existingName)) {
+        [void]$existingActionNames.Add($existingName)
+    }
+}
+Write-Log INFO "Loaded $($existingActionNames.Count) existing action names."
+
+# ---- Prepare entitlement icons once (if requested) ----------------------
+$icons = $null
+if ($CreateEntitlements -and ($CreateDesktopIcons -or $CreateStartMenuIcons)) {
+    $icons = New-TakeOverEntitlementIcons -Desktop ([bool]$CreateDesktopIcons) -StartMenu ([bool]$CreateStartMenuIcons)
+}
+
+# ---- Create only the missing takeover actions ---------------------------
+$commandTotal = $TakeOverCommands.Count
+$commandIndex = 0
+
+foreach ($Command in $TakeOverCommands) {
+    $commandIndex++
+    Write-Progress `
+        -Activity 'Creating takeover actions' `
+        -Status "$commandIndex of $commandTotal - $($Command.DisplayName)" `
+        -PercentComplete (($commandIndex / [Math]::Max($commandTotal, 1)) * 100)
+
+    if (-not $Command.Managed) {
+        Write-Log WARN "Unmanaged package '$($Command.DisplayName)' was discovered, but takeover creation for unmanaged packages is not implemented; skipped."
+        continue
     }
 
-    $results = @()
+    $ActionName = "Take Over $($Command.DisplayName)"
 
-    # Pre-process ExcludeApps for case-insensitive comparison
-    $excludeAppsLower = $ExcludeApps | ForEach-Object { $_.ToLower() }
+    try {
+        $CurrentPackage = Get-LiquitPackage -ID $Command.PackageID
 
-    foreach ($shortcut in $allShortcuts) {
-        $shortcutInfo = $null
-    
-        # Determine shortcut type based on extension and call the appropriate function
-        if ($shortcut.Extension -eq ".lnk") {
-            $shortcutInfo = Get-LnkShortcutInfo -Path $shortcut.FullName
-        } elseif ($shortcut.Extension -eq ".url") {
-            $shortcutInfo = Get-UrlShortcutInfo -Path $shortcut.FullName
-        } else {
-            continue # Skip to the next shortcut
+        # --- Take-over install action (skip if it already exists) ---
+        if ($existingActionNames.Contains($ActionName)) {
+            $script:Summary.ActionsSkipped++
+            Write-Log DEBUG "Existing action found; skipped '$ActionName'."
+        }
+        else {
+            $Action = New-LiquitAction `
+                -ActionSet $ActionSet `
+                -Name $ActionName `
+                -Type 'installpackage' `
+                -Enabled $true `
+                -Settings @{
+                    title = "$($Command.DisplayName)"
+                    value = $CurrentPackage.ID
+                }
+
+            $null = New-LiquitAttribute `
+                -Entity $Action `
+                -Link $CurrentPackage `
+                -ID 'package'
+
+            # File-exists detection.
+            $FilterSet = New-LiquitFilterSet -Action $Action
+
+            $null = New-LiquitFilter `
+                -FilterSet $FilterSet `
+                -Type 'fileexists' `
+                -Settings @{ path = [string]$Command.FullPath } `
+                -Value 'true'
+
+            Write-Log DEBUG "Added file-exists filter '$($Command.FullPath)' to '$ActionName'."
+
+            # Was this package selected for the process check?
+            $processFilterRequested =
+                $AddProcessNotRunningFilter -and
+                $processFilterIds.Contains([string]$Command.PackageID)
+
+            if ($processFilterRequested) {
+                # Separate filter set = file exists AND process does not exist.
+                $ProcessFilterSet = New-LiquitFilterSet -Action $Action
+
+                $null = New-LiquitFilter `
+                    -FilterSet $ProcessFilterSet `
+                    -Type 'processexists' `
+                    -Settings @{ name = [string]$Command.FileName } `
+                    -Value 'false'
+
+                Write-Log DEBUG "Added process-not-running filter for '$($Command.FileName)' ($($Command.Platform)) to '$ActionName'."
+            }
+
+            [void]$existingActionNames.Add($ActionName)
+            $script:Summary.ActionsCreated++
+            Write-Log INFO "Created '$ActionName'."
         }
 
-        if ($shortcutInfo) {
-            # Check for empty target path (applies to both LNK and URL)
-            if ([string]::IsNullOrWhiteSpace($shortcutInfo.TargetPath)) {
-                Write-Verbose "Skipping shortcut $($shortcut.FullName) due to empty TargetPath."
-                continue # Skip to the next shortcut
+        # --- User collection (find or create) ---
+        $collection = $null
+        if ($CreateCollections) {
+            $collection = Get-LiquitUserCollection -Name $Command.DisplayName -ErrorAction SilentlyContinue |
+                Where-Object { [string]$_.Name -eq $Command.DisplayName } |
+                Select-Object -First 1
+
+            if (-not $collection) {
+                $collection = New-LiquitUserCollection -Name $Command.DisplayName
+                $script:Summary.CollectionsCreated++
+                Write-Log INFO "Created user collection '$($Command.DisplayName)'."
+            }
+        }
+
+        # --- Entitlement + move-user action ---
+        if ($CreateEntitlements -and $collection) {
+            # A brand-new collection's identity can take a moment to become
+            # queryable. Retry a few times before giving up.
+            $identity = $null
+            for ($attempt = 1; $attempt -le 5; $attempt++) {
+                $identity = Get-LiquitIdentity -Name $collection.Name -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($identity) { break }
+                Start-Sleep -Milliseconds 750
             }
 
-            # Skip Windows system-related shortcuts (e.g., C:\Windows\System32\cmd.exe)
-            if ($shortcutInfo.Type -eq "LNK" -and ($shortcutInfo.TargetPath.ToLower()).StartsWith("c:\windows")) {
-                Write-Verbose "Skipping Windows system shortcut: $($shortcut.FullName)"
-                continue # Skip to the next shortcut
+            if (-not $identity) {
+                Write-Log WARN "No identity found for collection '$($collection.Name)'; skipped entitlement for '$($Command.DisplayName)'."
             }
+            else {
+                # Create entitlement; treat an explicit duplicate response as an
+                # idempotent skip, and retry the transient "resource does not
+                # exist" error that can occur while a new identity commits.
+                $entitlementParams = @{
+                    Package  = $CurrentPackage
+                    Publish  = 'Workspace'
+                    Stage    = 'Production'
+                    Identity = $identity
+                }
+                if ($icons) { $entitlementParams.Icons = $icons }
 
-            # --- COMBINED GROUPING LOGIC (Prioritizes Start Menu folder, then Target Path) ---
-            $groupName = "Other / Uncategorized" # Default fallback
-            $shortcutDirectory = $shortcut.DirectoryName
-            $targetPathToAnalyze = $shortcutInfo.TargetPath
-
-            # --- 1. Calculate StartMenuGroupName ---
-            $startMenuGroupName = $null
-            foreach ($smPath in $startMenuPaths) {
-                $normalizedSmPath = $smPath.TrimEnd('\') # Ensure no trailing slash for consistent comparison
-                $normalizedShortcutDirectory = $shortcutDirectory.TrimEnd('\')
-
-                if ($normalizedShortcutDirectory.StartsWith($normalizedSmPath, [System.StringComparison]::OrdinalIgnoreCase)) {
-                    $relativePath = $normalizedShortcutDirectory.Substring($normalizedSmPath.Length).TrimStart('\')
-                    $segments = $relativePath.Split('\', [System.StringSplitOptions]::RemoveEmptyEntries)
-
-                    if ($segments.Length -gt 0) {
-                        # Iterate from deepest to shallowest to find the most specific non-generic folder name
-                        for ($i = $segments.Length - 1; $i -ge 0; $i--) {
-                            $segment = $segments[$i]
-                            $segmentLower = $segment.ToLower()
-                            # Exclude common generic folders that are unlikely to be meaningful app names.
-                            if (-not ($segmentLower -in @("programs", "common", "tools", "utility", "system tools", "accessories", "maintenance", "microsoft office tools", "bin", "doc", "html", "lib", "fonts", "x86", "x64", "programdata", "data", "appdata", "local", "roaming", "profile", "users", "drivers", "resources", "shared", "installer", "setup", "update", "temp", "tmp", "logs", "cache", "config", "settings", "applications", "apps", "main", "default", "desktop", "start menu", "software"))) {
-                                $startMenuGroupName = $segment
-                                break # Found a good, specific name, stop searching deeper
-                            }
+                $entitlementDone = $false
+                for ($attempt = 1; $attempt -le 5 -and -not $entitlementDone; $attempt++) {
+                    try {
+                        $null = New-LiquitPackageEntitlement @entitlementParams
+                        $script:Summary.EntitlementsCreated++
+                        Write-Log INFO "Created entitlement for '$($Command.DisplayName)'."
+                        $entitlementDone = $true
+                    }
+                    catch {
+                        $msg = $_.Exception.Message
+                        if ($msg -match '(?i)already exists|duplicate|conflict') {
+                            Write-Log DEBUG "Entitlement already exists for '$($Command.DisplayName)'; skipped."
+                            $entitlementDone = $true
+                        }
+                        elseif ($msg -match '(?i)does not exist or one of its queried reference' -and $attempt -lt 5) {
+                            Write-Log DEBUG "Entitlement identity not ready for '$($Command.DisplayName)'; retry $attempt."
+                            Start-Sleep -Milliseconds 1000
+                        }
+                        else {
+                            Write-Log ERROR "Entitlement failed for '$($Command.DisplayName)': $msg"
+                            $entitlementDone = $true
                         }
                     }
-                    break # Found the base Start Menu path for this shortcut
                 }
-            }
 
-            # --- 2. Calculate TargetBasedGroupName using the new function ---
-            $targetBasedGroupName = Get-TargetBasedAppName -TargetPath $targetPathToAnalyze -ShortcutType $shortcutInfo.Type
-        
-            # --- Final GroupName Decision ---
-            # Prioritize Start Menu grouping if it provides a specific application name
-            if (-not ([string]::IsNullOrWhiteSpace($startMenuGroupName))) {
-                $groupName = $startMenuGroupName
-            } else {
-                # Otherwise, fall back to the TargetPath-based grouping
-                $groupName = $targetBasedGroupName
-            }
-            # --- END COMBINED GROUPING LOGIC ---
-
-            # --- Exclusion Logic ---
-            $shortcutNameLower = $shortcut.BaseName.ToLower()
-            $groupNameLower = $groupName.ToLower()
-
-            if ($excludeAppsLower.Count -gt 0) {
-                if ($excludeAppsLower -contains $shortcutNameLower -or $excludeAppsLower -contains $groupNameLower) {
-                    Write-Verbose "Skipping excluded application: $($shortcut.BaseName) (Group: $groupName)"
-                    continue # Skip adding this shortcut to results
+                # Move-user action (skip if it already exists).
+                $memberActionName = "Move User to $($Command.DisplayName)"
+                if ($existingActionNames.Contains($memberActionName)) {
+                    Write-Log DEBUG "Existing move-user action found; skipped '$memberActionName'."
                 }
-            }
-            # --- End Exclusion Logic ---
+                else {
+                    $AddUserAction = New-LiquitAction -ActionSet $ActionSet -Type 'identitymember' -Name $memberActionName -IgnoreErrors $true -Settings @{
+                        add   = $true
+                        title = "$($Command.DisplayName)"
+                        group = $identity.ID
+                    } -Context Server
 
-            # Get the resolved icon file path first
-            $resolvedIconPath = Get-ResolvedIconFilePath -IconLocation $shortcutInfo.IconLocation -FallbackTargetPath $shortcutInfo.TargetPath
+                    $UserFilterSet = New-LiquitFilterSet -Action $AddUserAction
+                    $UserFilter = New-LiquitFilter -FilterSet $UserFilterSet -Type 'packageinstalled' -Settings @{
+                        title = "$($CurrentPackage.Name)"
+                        value = "$($CurrentPackage.ID)"
+                    } -Value '0'
+                    $null = New-LiquitAttribute -Entity $UserFilter -Id 'package' -Link $CurrentPackage
 
-            # Then, extract the icon as base64 using the resolved path
-            $iconBase64 = Get-IconAsBase64 -ResolvedFilePath $resolvedIconPath
-
-            # Add the processed shortcut information to the results
-            $results += [PSCustomObject]@{
-                ShortcutName    = $shortcut.BaseName
-                Type            = $shortcutInfo.Type
-                TargetPath      = $shortcutInfo.TargetPath
-                Arguments       = $shortcutInfo.Arguments
-                RawIconLocation = $shortcutInfo.IconLocation   # The original IconLocation string from the shortcut
-                ResolvedIconPath = $resolvedIconPath           # The actual file path that Get-IconAsBase64 attempted to use
-                Icon            = $iconBase64                  # <--- THIS LINE IS CRITICAL
-                GroupName       = $groupName                   # The derived group name
-                SourcePath      = $shortcut.FullName           # The full path to the .lnk or .url file
+                    [void]$existingActionNames.Add($memberActionName)
+                    Write-Log INFO "Created '$memberActionName'."
+                }
             }
         }
     }
+    catch {
+        $failedLine = $_.InvocationInfo.ScriptLineNumber
+        $failedCode = ([string]$_.InvocationInfo.Line).Trim()
 
-    if ($results.Count -gt 0) {
-        # Group the results by the GroupName property and sort alphabetically
-        $groupedResults = $results | Group-Object -Property GroupName | Sort-Object Name
-        return $groupedResults # Changed to return grouped results for convenience if desired by calling script
+        Write-Log ERROR (
+            "Failed to process '$($Command.DisplayName)' at line $failedLine " +
+            "[$failedCode]: $($_.Exception.Message)"
+        )
+        Write-Log DEBUG "Exception type: $($_.Exception.GetType().FullName)"
+        Write-Log DEBUG "Stack: $($_.ScriptStackTrace)"
     }
-    return $results # Fallback: return raw results if no grouping (e.g., if results.Count is 0 after filtering)
 }
 
-function Add-Base64Padding {
-    param (
-        [string]$Base64String
-    )
+Write-Progress -Activity 'Creating takeover actions' -Completed
 
-    $padding = ""
-    $mod = $Base64String.Length % 4
-    if ($mod -eq 1) {
-        # This case should technically not happen with valid Base64, but included for robustness
-        $padding = "==="
-    } elseif ($mod -eq 2) {
-        $padding = "=="
-    } elseif ($mod -eq 3) {
-        $padding = "="
-    }
-    return $Base64String + $padding
-}
+# ---- Summary ------------------------------------------------------------
+$summaryText = [pscustomobject]$script:Summary | Format-List | Out-String
+Add-Content -LiteralPath $LogPath -Value "Run summary$summaryText" -Encoding UTF8
 
-# Variables
-$LiquitURI = 'https://john.liquit.com' # Replace this with your zone
-$username = 'local\apiaccess'          # Replace this with a service account you have created for creating and accessing this information
-$password = 'IsaiahMaddux@2014'        # Enter the password for that service Account
-$PackagePrefix = 'Shortcut - '
-$base64CitiLogo = 'iVBORw0KGgoAAAANSUhEUgAAAFkAAABZCAMAAABi1XidAAACN1BMVEUAAAAAAP//AAAAgP//AAAAVf//VQBAQP//QEAzZsz/MzMrVdX/KyskSdv/ORwaZuYuXegnYuskW9siVd0gYN//QDArVeMoXuT/Nij/QCYkVecpXOD/PSknWOL/OycmXuP/QCQjWOUhWub/OikoWN8kV+IjXOMiWuP/PCj/OyckW+EoW+P/PCYlWuT/Oiv/PSkjWuEnXeL/OiYmWuMlXeMkW+QmWeEmXOL/OyolWuL/PikkWeP/PCgjWuQnXeQmWuX/PCklXOEkWuImWuMlXOQlW+QkWuIlWuMlXOP/PSgkW+QkWuT/PCcmW+L/Oyn/PCj/OyckW+P/PCkmXOQmW+QlWuIlXOL/PCckWuMmXOMmWuT/PCj/OyckW+ImXOMlWuP/PCcmXOIlWuIlXOMkWuP/PCn/PCj/OyglWuIkWuP/PCj/PCglW+QlW+QmXOL/OyglW+IlW+P/PCgkWuP/PCf/PSklW+IlXOMkWuMmXOMlW+P/PSj/Oyn/PCklW+MlW+P/OyklW+QlW+P/PCj/PCn/PCj/PCgkWuMlW+MlW+MkW+L/PCglW+MkWuP/PCglW+MlW+MlXOMkW+MlW+MlW+IlW+P/PCj/PCglW+MkW+MlW+P/PCglW+MlW+MlW+MmW+MlW+T/PCj/PCglW+P/PCglW+P/PCglW+MlW+P/PCj/PCglW+P/PCglW+MlW+P/PCglWuMlW+MlW+P/PCglW+MlW+P/PCglW+MlW+P/PCglW+P/PCj////cfsi+AAAAunRSTlMAAQECAgMDBAQFBQYGBwkKCw0ODxAQEhMTFBUZGRoaGxwdHx8gIyQlJicqLS8wMDIzNDU2Nzg8PT0+Pj9AQUJEREVHSktMT1JTU1RVVVdXWltcXV5fYGFhY2RmZmhqbG5vcnR1d3d4eXx/f4CDhI6Oj5GRk5WXmJmbnJ2go6qrrrCxs7O2t7i9v8HEx8nLzc/Q0dLT1tjZ2t7g4eHi4+bn6Ojq6+vs8fLz8/T19fb39/j5+vr7/Pz9/v6DZrtqAAAAAWJLR0S8StLi7wAAAkpJREFUWMNjYBgFo2AUjIJRMApGwSgYBSMUiFqEJ6SnRntqsFHTVBab/Om7YWBNa4wMlczli5m2GxVsrtGnhsE+s+EmrtoGY+2sodjdki0Qk7qzHBRA7tcLql4CFlkWQJnBRmAHry/SQBLj8ekDm13CRYHBVitBRtTKwfhKEIrJbyFIvIGHfINXgdKCP4yrUrgOxpRoAxndzEGmwcqLgLqXwJNB5ZZdu+BybKUgo/PJNDmtFgh04NwVu5BMZmDKBslqUiVdo5pMTUCJyZxu5RMXbJjVlWfCCBEQc3V1dQHShvZAsBZosj0YiDMwKAJlrIk1lzF0xi4YmGwJFjIHMrcD6c5dKMCJgSECSE0h0mDBOmTNO4qZqWUyL0T3pkkdUzeBWVXMVDK5EqRlfqwQKHRj5wHZlUgmg8I5ZBdyOBNvsskOoNJ+aShPpBFsMNxkEFDfhZw2iDe5CahyqSycyx3LzEAdk4U2AFUmYwhTwWRHUHKQp4XJYUCFixloYXIcUOFMmpjsBVS4jpUWJuuCtJnTwmTGWUCV9UgC/NQymSEHlDgC4VzVWYHoJquBTBYn3WShBaBCI54ZwvNYsGtrCJrJ4iCTg0k3mcF5C7j0TDLTskvsBTFXS6GaDA6w5Zm2ph5luqSVopFbUcqzje5obmbIhMuZk2Yyg+18JIMnGKOHMwN/D7kmMwikzIFq7Y1jB4sYz507F5GBhCsgJfcmAwYGX6BMOyk1oXZUZkFumCouadng3LwMb5HR3sQoGAWjYBSMglEwCkbBsAcAs+XJiC5ARngAAAAASUVORK5CYII='
+Write-Host ''
+Write-Host 'Run summary' -ForegroundColor Cyan
+Write-Host $summaryText.TrimEnd()
+Write-Host "Detailed log: $LogPath" -ForegroundColor Cyan
 
-# Create Connection to Application Workspace
-$credentials = New-Object -TypeName System.Management.Automation.PSCredential -ArgumentList $username, (ConvertTo-SecureString -String $password -AsPlainText -Force)
-Connect-LiquitWorkspace -URI $LiquitURI -Credential $credentials -ErrorAction Stop
-
-# Get all the shortcuts on the machine
-# Write-Host "Gathering shortcuts from Start Menu..."
-$AvailableGroups = Get-Shortcuts
-# Write-Host "Found $($AvailableGroups.Count) grouped applications."
-
-# Process each group and potentially create Liquit packages
-ForEach ($Group in $AvailableGroups) {
-    # Combine Package Prefix with Group Name
-    $FullPackageName = $PackagePrefix + $Group.Name
-    $Description = "Automatically generated package for '" + $Group.Name + "' based on Start Menu shortcuts."
-
-    $PackageExist = Get-LiquitPackage -Name $FullPackageName -ErrorAction SilentlyContinue
-
-    If (!$PackageExist) {
-        
-        $path = "C:\Temp"
-        if (-not (Test-Path -Path $path)) {
-            New-Item -ItemType Directory -Path $path -Force | Out-Null
-        }
-        $appIcon = Add-Base64Padding -Base64String $base64CitiLogo
-        $bytes = [System.Convert]::FromBase64String($appIcon)
-        [System.IO.File]::WriteAllBytes("$path\icon.png", $bytes) | Out-Null
-        $iconPath = "$path\icon.png"
-        $iconContent = New-LiquitContent -Path $iconPath
-        $AWPackage = New-LiquitPackage -Name $FullPackageName -Type "Launch" -DisplayName "$($Group.Name)" -Description $Description -Priority 100 -Enabled $true -Offline $true -Web $false -Icon $iconContent
-        $AWSnapshot = New-LiquitPackageSnapshot -Package $AWPackage -Name "Initial Rollout"
-        $AWFilterSet = New-LiquitFilterSet -Snapshot $AWSnapshot
-
-        ForEach ($IndShortcut in $Group.Group) {
-            # Create Icon for Shortcut
-            $appIcon = Add-Base64Padding -Base64String $IndShortcut.Icon
-            $bytes = [System.Convert]::FromBase64String($appIcon)
-            Try {
-                [System.IO.File]::WriteAllBytes("$path\icon.png", $bytes) | Out-Null
-                $iconPath = "$path\icon.png"
-                $iconContent = New-LiquitContent -Path $iconPath
-            } catch {
-                $appIcon = Add-Base64Padding -Base64String $base64CitiLogo
-                $bytes = [System.Convert]::FromBase64String($appIcon)
-                [System.IO.File]::WriteAllBytes("$path\icon.png", $bytes) | Out-Null
-                $iconPath = "$path\icon.png"
-                $iconContent = New-LiquitContent -Path $iconPath
-            }
-            $trimmedString = $IndShortcut.ShortcutName -replace '\s', ''
-            # Create the shortcut on the package
-            $Shorcut = New-LiquitPackageShortcut -Snapshot $AWSnapshot -ID $trimmedString -Name $($IndShortcut.ShortcutName) -Description $($IndShortcut.ShortcutName) -Enabled $true # -Icon $iconContent
-            $Shorcut | Set-LiquitPackageShortcut -Icon $iconContent
-            # Create the action set for the shortcuts
-            $AWActionSet = New-LiquitActionSet -Snapshot $AWSnapshot -Type Launch -Name $($IndShortcut.ShortcutName) -Enabled $true -Frequency Always -Process Sequential -Collection $trimmedString
-            $FilterSet = New-LiquitFilterSet -ActionSet $AWActionSet
-            New-Liquitfilter -FilterSet $FilterSet -Type fileexists -Settings @{path = "$($IndShortcut.TargetPath)";} -Value "true"
-            New-Liquitfilter -FilterSet $AWFilterSet -Type fileexists -Settings @{path = "$($IndShortcut.TargetPath)";} -Value "true"
-            If ($($IndShortcut.Type) -eq 'LNK_RESOLVED_URL'){
-                New-LiquitAction -ActionSet $AWActionSet -Name "Launch $($IndShortcut.ShortcutName)" -Type 'openurl' -Enabled $true -IgnoreErrors $false -Context User -Settings @{name = "Launch $($IndShortcut.ShortcutName)"; url = "$($IndShortcut.TargetPath)"}
-            } else {
-                New-LiquitAction -ActionSet $AWActionSet -Name "Launch $($IndShortcut.ShortcutName)" -Type 'processstart' -Enabled $true -IgnoreErrors $false -Context User -Settings @{name = $($IndShortcut.TargetPath); parameters = "$($IndShortcut.Arguments)"}
-            }
-        }
-        If ($CreateEntitlements) {
-            $Context = Get-LiquitContext -Name 'Shortcuts - All Users and Devices'
-            If (!$Context) {
-                $Context = New-LiquitContext -Filter -Name 'Shortcuts - All Users and Devices' -Priority 100 -Enabled $true -Filters @{operator = "AND"; sets =@()}
-                Start-Sleep -Seconds 10
-            }
-            If ($CreateDesktopIcons -or $CreateStartMenuIcons) {
-                $Icons = New-Object Liquit.API.Server.V3.PackageEntitlementIcons
-                If ($CreateDesktopIcons) {
-                    $Icons.Desktop = $true
-                }
-                If ($CreateStartMenuIcons) {
-                    $Icons.StartMenu = $true
-                }
-            }
-            $Identity = Get-LiquitIdentity -Type Context | Where-Object {$_.Name -eq 'Shortcuts - All Users and Devices'}
-            If ($Icons) {
-                $Entitlement = New-LiquitPackageEntitlement -Package $AWPackage -Publish Workspace -Stage Production -Identity $Identity -Icons $Icons
-            } else {
-                $Entitlement = New-LiquitPackageEntitlement -Package $AWPackage -Publish Workspace -Stage Production -Identity $Identity
-            }
-        }
-    } else {
-        $AWPackage = Get-LiquitPackage -Name $FullPackageName
-        $AWSnapshot = Get-LiquitPackageSnapshot -Package $AWPackage -Type Development
-        $AWActionSets = Get-LiquitActionSet -Snapshot $AWSnapshot -Type Launch
-        $AWFilterSet = Get-LiquitFilterSet -Snapshot $AWSnapshot
-
-        ForEach ($IndShortcut in $Group.Group) {
-            If ($IndShortcut.ShortcutName -notin $AWActionSets.Name) {
-                # Create Icon for Shortcut
-                $appIcon = Add-Base64Padding -Base64String $IndShortcut.Icon
-                $bytes = [System.Convert]::FromBase64String($appIcon)
-            Try {
-                [System.IO.File]::WriteAllBytes("$path\icon.png", $bytes) | Out-Null
-                    $iconPath = "$path\icon.png"
-                    $iconContent = New-LiquitContent -Path $iconPath
-                } catch {
-                    $iconContent = $null
-                }
-                $trimmedString = $IndShortcut.ShortcutName -replace '\s', ''
-                # Create the shortcut on the package
-                $Shortcut = New-LiquitPackageShortcut -Snapshot $AWSnapshot -ID $trimmedString -Name $($IndShortcut.ShortcutName) -Description $($IndShortcut.ShortcutName) -Enabled $true # -Icon $iconContent
-                $Shortcut | Set-LiquitPackageShortcut -Icon $iconContent
-                # Create the action set for the shortcuts
-                $AWActionSet = New-LiquitActionSet -Snapshot $AWSnapshot -Type Launch -Name $($IndShortcut.ShortcutName) -Enabled $true -Frequency Always -Process Sequential -Collection $trimmedString
-                $FilterSet = New-LiquitFilterSet -ActionSet $AWActionSet
-                New-Liquitfilter -FilterSet $FilterSet -Type fileexists -Settings @{path = "$($IndShortcut.TargetPath)";} -Value "true"
-                New-Liquitfilter -FilterSet $AWFilterSet -Type fileexists -Settings @{path = "$($IndShortcut.TargetPath)";} -Value "true"
-                If ($($IndShortcut.Type) -eq 'LNK_RESOLVED_URL'){
-                    New-LiquitAction -ActionSet $AWActionSet -Name "Launch $($IndShortcut.ShortcutName)" -Type 'openurl' -Enabled $true -IgnoreErrors $false -Context User -Settings @{name = "Launch $($IndShortcut.ShortcutName)"; url = "$($IndShortcut.TargetPath)"}
-                } else {
-                    New-LiquitAction -ActionSet $AWActionSet -Name "Launch $($IndShortcut.ShortcutName)" -Type 'processstart' -Enabled $true -IgnoreErrors $false -Context User -Settings @{name = $($IndShortcut.TargetPath); parameters = "$($IndShortcut.Arguments)"}
-                }
-            }
-        }
-    }
-    
-}
+if ($script:Summary.Errors -gt 0) { exit 1 }
+exit 0
